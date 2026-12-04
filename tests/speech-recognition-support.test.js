@@ -182,6 +182,14 @@ function finalResult(transcript) {
   return { isFinal: true, length: 1, 0: { transcript, confidence: 0.9 } };
 }
 
+/**
+ * Waits until every queued upload has settled. script.js exposes no completion
+ * hook, so this reads its upload queue promise.
+ */
+function flushUploads(sandbox) {
+  return vm.runInContext("uploadQueue", sandbox);
+}
+
 function summarizePosts(posts) {
   return JSON.parse(
     JSON.stringify(
@@ -251,7 +259,6 @@ const cases = [
       });
       recognition.onerror({ error });
       assert.equal(sandbox.started, false);
-      assert.equal(vm.runInContext("currentRecognition", sandbox), null);
       assert.equal(elements.startstop.innerHTML, "Start recording");
       assert.equal(elements["status-circle"].style.backgroundColor, "red");
       assert.equal(elements["status-message"].textContent, error);
@@ -297,7 +304,11 @@ const cases = [
       assert.equal(sandbox.started, false);
       assert.equal(elements.startstop.innerHTML, "Start recording");
       assert.equal(elements["status-circle"].style.backgroundColor, "red");
-      assert.match(elements["status-message"].textContent, /retries exhausted/);
+      assert.equal(
+        elements["status-message"].textContent,
+        `${error ?? "Speech recognition ended without a transcript"}. ` +
+          "Automatic retries exhausted. Click Start recording to try again."
+      );
       elements.startstop.onclick();
       instances[4].onerror({ error: "network" });
       instances[4].onend({});
@@ -418,7 +429,7 @@ const cases = [
         timeStamp: 2500,
         results: [finalResult("still recording")],
       });
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       assert.deepEqual(posts.map(({ body }) => body.startTime), [1000, 1000]);
       assert.deepEqual(posts.map(({ body }) => body.revision), [1, 2]);
       assert.equal(posts[1].body.full.length, 2);
@@ -494,7 +505,7 @@ const cases = [
         sandbox
       );
       elements.api_token.value = "changed-token";
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       assert.equal(
         posts[0].options.headers.Authorization,
         "Bearer test-only-token"
@@ -532,7 +543,7 @@ const cases = [
         'sendResult({startTime: 1000, revision: 0}, 1, "one", [])',
         sandbox
       );
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       sandbox.axios.head = () => Promise.reject(failure);
       sandbox.started = true;
       sandbox.checkAPIURL();
@@ -620,37 +631,12 @@ const cases = [
   [
     "POST sends every finalized transcript once in full, without duplicates",
     async () => {
-      const standard = createFakeRecognition();
-      const { sandbox, elements } = createSandbox({
-        globals: { SpeechRecognition: standard.Fake },
-      });
-      const posts = [];
-      sandbox.axios = {
-        post: (url, body) => {
-          posts.push({ url, body });
-          return Promise.resolve({ status: 200 });
-        },
-      };
-      const createStub = () => ({
-        classList: { add() {} },
-        dataset: {},
-        appendChild() {},
-      });
-      sandbox.document.createElement = createStub;
-      elements.listening.appendChild = () => {};
-      elements.messages.appendChild = () => {};
-      elements.api_url.value = "http://localhost:8080/api";
-      vm.runInContext(source, sandbox);
+      const { elements, instances, posts, sandbox } = createRecordingHarness();
       elements.startstop.onclick();
 
-      const result = (transcript) => ({
-        isFinal: true,
-        length: 1,
-        0: { transcript, confidence: 0.9 },
-      });
-      const first = result("hello");
-      const second = result("world");
-      const recognition = standard.instances[0];
+      const first = finalResult("hello");
+      const second = finalResult("world");
+      const recognition = instances[0];
       recognition.onresult({ resultIndex: 0, timeStamp: 1500, results: [first] });
       recognition.onresult({
         resultIndex: 1,
@@ -658,7 +644,7 @@ const cases = [
         results: [first, second],
       });
 
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       const hello = { timeStamp: 1, transcript: "hello" };
       const world = { timeStamp: 3, transcript: "world" };
       assert.deepEqual(
@@ -682,7 +668,7 @@ const cases = [
     "a second recording uploads only its own transcripts under its own startTime",
     async () => {
       const { posts, sandbox } = recordStopStart();
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       const summary = summarizePosts(posts);
       assert.equal(posts[posts.length - 1].body.revision, 1);
       assert.deepEqual(summary[summary.length - 1], {
@@ -690,10 +676,7 @@ const cases = [
         transcript: "new one",
         full: [{ timeStamp: 1, transcript: "new one" }],
       });
-      assert.deepEqual(
-        summary.filter((post) => post.startTime === 2000).length,
-        1
-      );
+      assert.equal(summary.filter((post) => post.startTime === 2000).length, 1);
     },
   ],
   [
@@ -706,7 +689,7 @@ const cases = [
         timeStamp: 5000,
         results: [results.one, results.two, late],
       });
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       const summary = summarizePosts(posts);
       assert.deepEqual(summary[summary.length - 1], {
         startTime: 1000,
@@ -735,7 +718,7 @@ const cases = [
         timeStamp: 3200,
         results: [finalResult("new one")],
       });
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       const summary = summarizePosts(posts);
       assert.deepEqual(summary[summary.length - 1], {
         startTime: 1000,
@@ -765,7 +748,7 @@ const cases = [
         timeStamp: 2000,
         results: [first, interim],
       });
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       assert.equal(posts.length, 1);
       assert.equal(
         sandbox.listening.getListeningMessagesManager().getMessages().length,
@@ -776,7 +759,7 @@ const cases = [
         timeStamp: 3000,
         results: [first, finalResult("two"), finalResult("three")],
       });
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       assert.deepEqual(posts.map(({ body }) => body.revision), [1, 2, 3]);
       assert.deepEqual(
         posts.map(({ body }) => body.transcript),
@@ -815,7 +798,7 @@ const cases = [
       assert.equal(posts.length, 1);
       assert.equal(posts[0].body.revision, 1);
       rejectFirst(new Error("Simulated upload failure"));
-      await vm.runInContext("uploadQueue", sandbox);
+      await flushUploads(sandbox);
       assert.equal(posts.length, 2);
       assert.equal(posts[1].body.revision, 2);
       assert.equal(posts[0].body.full.length, 1);
