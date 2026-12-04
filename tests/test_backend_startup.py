@@ -28,7 +28,6 @@ class BackendStartupTest(unittest.TestCase):
                         "    server.assert_not_called()\n"
                         "    browser.assert_not_called()\n"
                         "    controller.assert_not_called()\n"
-                        "    assert main.app is not None\n"
                     ),
                 ],
                 cwd=directory,

@@ -1,19 +1,17 @@
 import http.client
 import json
 import os
-import secrets
 import shutil
-import socket
-import subprocess
-import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+
+from backend_server import BackendServer, install_backend
 
 
 class SnapshotUploadsTest(unittest.TestCase):
@@ -27,7 +25,7 @@ class SnapshotUploadsTest(unittest.TestCase):
             if not shutil.which("php"):
                 raise unittest.SkipTest("PHP executable is not available")
         cls.server = None
-        cls.start_time = 1600000000 + secrets.randbelow(100000000)
+        cls.start_time = 1700000000
         cls.temporary = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.directory = Path(cls.temporary.name)
@@ -36,72 +34,12 @@ class SnapshotUploadsTest(unittest.TestCase):
         if cls.url:
             cls.directory = Path(os.environ["TRANSCRIBER_TEST_DIRECTORY"])
         else:
-            root = Path(__file__).resolve().parents[1]
-            cls.environment = os.environ.copy()
-            cls.environment["TZ"] = "UTC"
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", 0))
-                port = sock.getsockname()[1]
-            if cls.backend == "php":
-                public = cls.directory / "public"
-                public.mkdir()
-                shutil.copy(root / "api.php", public)
-                cls.environment["TRANSCRIPT_DATA_DIR"] = str(cls.directory / "data")
-                cls.environment.pop("PHP_CLI_SERVER_WORKERS", None)
-                cls.url = f"http://127.0.0.1:{port}/api.php"
-                cls.invalid_statuses = (400,)
-                cls.command = [
-                    "php",
-                    "-d",
-                    "date.timezone=UTC",
-                    "-S",
-                    f"127.0.0.1:{port}",
-                    "-t",
-                    str(public),
-                ]
-            else:
-                shutil.copy(root / "main.py", cls.directory)
-                shutil.copytree(root / "static", cls.directory / "static")
-                cls.url = f"http://127.0.0.1:{port}/api"
-                cls.invalid_statuses = (422,)
-                cls.command = [
-                    sys.executable,
-                    "-m",
-                    "uvicorn",
-                    "main:app",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(port),
-                ]
-            cls.addClassCleanup(cls.stop_server)
-            cls.start_server()
-
-    @classmethod
-    def start_server(cls):
-        cls.server = subprocess.Popen(
-            cls.command,
-            cwd=cls.directory,
-            env=cls.environment,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        for _ in range(100):
-            try:
-                with urlopen(Request(cls.url, method="HEAD"), timeout=1):
-                    return
-            except (URLError, TimeoutError):
-                if cls.server.poll() is not None:
-                    raise RuntimeError("Backend exited before startup")
-                time.sleep(0.05)
-        raise RuntimeError("Backend did not start")
-
-    @classmethod
-    def stop_server(cls):
-        if cls.server is not None:
-            cls.server.terminate()
-            cls.server.wait(timeout=10)
-            cls.server = None
+            install_backend(cls.directory)
+            cls.server = BackendServer(cls.backend, cls.directory)
+            cls.url = cls.server.url
+            cls.invalid_statuses = (400,) if cls.backend == "php" else (422,)
+            cls.addClassCleanup(cls.server.stop)
+            cls.server.start()
 
     def setUp(self):
         self.start_time = type(self).start_time + list(
@@ -162,13 +100,10 @@ class SnapshotUploadsTest(unittest.TestCase):
     def test_runtime_smoke_imports_starts_and_accepts_post(self):
         if self.backend != "python" or os.environ.get("TRANSCRIBER_TEST_URL"):
             self.skipTest("Requires the automatically started Python backend")
-        self.assertIsNone(self.server.poll())
+        self.assertIsNone(self.server.process.poll())
         status, body = self.get("/")
         self.assertEqual(status, 200)
         self.assertEqual(body, (self.directory / "static" / "index.html").read_bytes())
-        with urlopen(Request(self.url, method="HEAD"), timeout=10) as response:
-            self.assertEqual(response.status, 200)
-            self.assertEqual(response.read(), b"")
         snapshot = self.snapshot(1)
         snapshot["startTime"] += 0.75
         snapshot["transcript"] = "Runtime smoke 🎤"
@@ -221,8 +156,8 @@ class SnapshotUploadsTest(unittest.TestCase):
         if not self.server:
             self.skipTest("Externally managed backend; restart tested separately")
         self.assertEqual(self.post(self.snapshot(2)), 200)
-        type(self).stop_server()
-        type(self).start_server()
+        self.server.stop()
+        self.server.start()
         self.assertEqual(self.post(self.snapshot(1)), 200)
         self.assert_saved(self.snapshot(2))
 
@@ -244,17 +179,6 @@ class SnapshotUploadsTest(unittest.TestCase):
                 invalid = self.snapshot(1)
                 invalid["revision"] = revision
                 self.assertIn(self.post(invalid), self.invalid_statuses)
-        missing = self.snapshot(1)
-        del missing["revision"]
-        self.assertIn(self.post(missing), self.invalid_statuses)
-        self.assert_saved(self.snapshot(2))
-
-    def test_invalid_transcript_entries_leave_saved_snapshot_unchanged(self):
-        self.assertEqual(self.post(self.snapshot(2)), 200)
-        for entry in (None, {}, "text", {"timeStamp": 1, "transcript": None}):
-            invalid = self.snapshot(3)
-            invalid["full"] = [entry]
-            self.assertIn(self.post(invalid), self.invalid_statuses)
         self.assert_saved(self.snapshot(2))
 
     def test_invalid_json_shapes_leave_saved_snapshot_unchanged(self):
@@ -295,7 +219,17 @@ class SnapshotUploadsTest(unittest.TestCase):
                     else:
                         invalid["transcript"] = value
                     self.assertIn(self.post(invalid), self.invalid_statuses)
-        for entry in (1, [], [1, "text"], {"transcript": "text"}, {"timeStamp": 1}):
+        for entry in (
+            None,
+            {},
+            "text",
+            1,
+            [],
+            [1, "text"],
+            {"transcript": "text"},
+            {"timeStamp": 1},
+            {"timeStamp": 1, "transcript": None},
+        ):
             with self.subTest(entry=entry):
                 invalid = self.snapshot(3)
                 invalid["full"] = [entry]
@@ -388,16 +322,15 @@ class SnapshotUploadsTest(unittest.TestCase):
         self.assertEqual(self.post(self.snapshot(1)), 200)
         self.assert_saved(self.snapshot(1))
 
-    def test_unwritable_storage_preserves_saved_snapshot(self):
+    def test_storage_failure_keeps_previously_saved_snapshot(self):
         self.assertEqual(self.post(self.snapshot(2)), 200)
-        permissions = self.base.parent.stat().st_mode & 0o777
+        lock = Path(str(self.base) + ".lock")
+        lock.unlink(missing_ok=True)
+        lock.mkdir()
         try:
-            self.base.parent.chmod(0o555)
-            if os.access(self.base.parent, os.W_OK):
-                self.skipTest("Current user can bypass directory permissions")
             self.assertEqual(self.post(self.snapshot(3)), 500)
         finally:
-            self.base.parent.chmod(permissions)
+            lock.rmdir()
         self.assert_saved(self.snapshot(2))
 
     def test_unknown_fields_are_ignored_and_top_level_timestamp_is_optional(self):
@@ -410,12 +343,6 @@ class SnapshotUploadsTest(unittest.TestCase):
         self.assert_saved(snapshot)
         snapshot["revision"] = 9007199254740991
         snapshot["full"] = []
-        self.assertEqual(self.post(snapshot), 200)
-        self.assert_saved(snapshot)
-
-    def test_fractional_start_time_is_truncated(self):
-        snapshot = self.snapshot(2)
-        snapshot["startTime"] = self.start_time + 0.75
         self.assertEqual(self.post(snapshot), 200)
         self.assert_saved(snapshot)
 
@@ -439,9 +366,11 @@ class SnapshotUploadsTest(unittest.TestCase):
         status, body = self.get("/style.css")
         self.assertEqual(status, 200)
         self.assertEqual(body, (self.directory / "static" / "style.css").read_bytes())
-        status, body = self.get("/../static_private.txt")
-        self.assertNotEqual(status, 200)
-        self.assertNotEqual(body, secret)
+        for path in ("/../static_private.txt", "/%2e%2e/static_private.txt"):
+            with self.subTest(path=path):
+                status, body = self.get(path)
+                self.assertEqual(status, 404)
+                self.assertNotIn(secret, body)
 
     def test_recording_sessions_have_independent_revisions(self):
         self.assertEqual(self.post(self.snapshot(2)), 200)

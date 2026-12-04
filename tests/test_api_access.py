@@ -1,15 +1,12 @@
 import json
-import os
 import shutil
-import socket
-import subprocess
-import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+from backend_server import BackendServer, install_backend
 
 
 class APIAccessCases:
@@ -20,63 +17,30 @@ class APIAccessCases:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
-        self.public = self.directory / "public"
-        self.public.mkdir()
-        root = Path(__file__).resolve().parents[1]
-        shutil.copy(root / "api.php", self.public)
-        shutil.copy(root / "main.py", self.directory)
-        shutil.copytree(root / "static", self.directory / "static")
+        install_backend(self.directory)
         self.server = None
         self.addCleanup(self.stop_server)
 
     def start_server(self, origins=None, token=None):
         self.stop_server()
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        self.base_url = f"http://127.0.0.1:{port}"
-        env = os.environ.copy()
-        env["TRANSCRIPT_ALLOWED_ORIGINS"] = self.origin if origins is None else origins
-        env["TRANSCRIPT_API_TOKEN"] = self.token if token is None else token
-        env["TRANSCRIPT_DATA_DIR"] = str(self.directory / "data")
-        if self.backend == "php":
-            command = ["php", "-S", f"127.0.0.1:{port}", "-t", str(self.public)]
-            self.url = self.base_url + "/api.php"
-        else:
-            command = [
-                sys.executable,
-                "-m",
-                "uvicorn",
-                "main:app",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-            ]
-            self.url = self.base_url + "/api"
-            if getattr(self, "root_path", ""):
-                command.extend(["--root-path", self.root_path])
-        self.server = subprocess.Popen(
-            command,
-            cwd=self.directory,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        self.server = BackendServer(
+            self.backend,
+            self.directory,
+            env={
+                "TRANSCRIPT_ALLOWED_ORIGINS": (
+                    self.origin if origins is None else origins
+                ),
+                "TRANSCRIPT_API_TOKEN": self.token if token is None else token,
+            },
+            root_path=getattr(self, "root_path", ""),
         )
-        for _ in range(200):
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                    return
-            except OSError:
-                if self.server.poll() is not None:
-                    self.fail("Backend exited before startup")
-                time.sleep(0.05)
-        self.fail("Backend did not start")
+        self.base_url = self.server.base_url
+        self.url = self.server.url
+        self.server.start()
 
     def stop_server(self):
         if self.server is not None:
-            self.server.terminate()
-            self.server.wait(timeout=10)
+            self.server.stop()
             self.server = None
 
     def request(self, method="POST", headers=None, body=None):
@@ -120,7 +84,7 @@ class APIAccessCases:
 
     def assert_cors(self, headers):
         self.assertEqual(headers["Access-Control-Allow-Origin"], self.origin)
-        self.assertIn("origin", headers["Vary"].lower())
+        self.assertIn("Origin", [name.strip() for name in headers["Vary"].split(",")])
         self.assertIsNone(headers["Access-Control-Allow-Credentials"])
 
     def assert_no_files(self):
@@ -133,12 +97,11 @@ class APIAccessCases:
                 status, headers, _ = self.preflight(method)
                 self.assertEqual(status, 200)
                 self.assert_cors(headers)
-                self.assertIn(method, headers["Access-Control-Allow-Methods"])
-                self.assertIn(
-                    "authorization", headers["Access-Control-Allow-Headers"].lower()
+                self.assertEqual(
+                    headers["Access-Control-Allow-Methods"], "HEAD, POST, OPTIONS"
                 )
-                self.assertIn(
-                    "content-type", headers["Access-Control-Allow-Headers"].lower()
+                self.assertEqual(
+                    headers["Access-Control-Allow-Headers"], self.allowed_headers
                 )
         self.assert_no_files()
 
@@ -254,7 +217,7 @@ class APIAccessCases:
     def test_errors_retain_cors_headers(self):
         self.start_server()
         status, headers, _ = self.request(headers=self.auth_headers(), body=b"{}")
-        self.assertIn(status, (400, 422))
+        self.assertEqual(status, self.invalid_status)
         self.assert_cors(headers)
         (self.directory / "data").write_text("Not a directory")
         status, headers, _ = self.request(headers=self.auth_headers())
@@ -270,6 +233,10 @@ class APIAccessCases:
 
 class PythonAPIAccessTest(APIAccessCases, unittest.TestCase):
     backend = "python"
+    invalid_status = 422
+    allowed_headers = (
+        "Accept, Accept-Language, Authorization, Content-Language, Content-Type"
+    )
 
     def test_root_path_preserves_authentication_and_same_origin(self):
         self.root_path = "/transcriber"
@@ -284,6 +251,8 @@ class PythonAPIAccessTest(APIAccessCases, unittest.TestCase):
 @unittest.skipUnless(shutil.which("php"), "PHP executable is not installed")
 class PHPAPIAccessTest(APIAccessCases, unittest.TestCase):
     backend = "php"
+    invalid_status = 400
+    allowed_headers = "Content-Type, Authorization"
 
 
 if __name__ == "__main__":
